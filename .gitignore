@@ -1,0 +1,9 @@
+# Collected data and anything that identifies how it was collected stay private
+data/
+queries/*
+!queries/example_queries.csv
+.env
+__pycache__/
+*.log
+ai_description_review_*
+CLAUDE.md
