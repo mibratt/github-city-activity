@@ -1,7 +1,10 @@
 # github-city-activity
 
-Estimate how many people are active on GitHub in a place (city or country) in a given year, from GitHub's
-public GraphQL API alone. Built as a possible indicator of software-development skills for city indices.
+Estimate how many people are active on GitHub in a place in a given year, from GitHub's public GraphQL API
+alone. Built as a possible indicator of software-development skills for city indices.
+
+**Status:** validated at country level only (eight countries, see below). City-level validation is still to
+do; the method is the same, but what area a city means and which search spellings to use are open.
 
 ## Method
 
@@ -14,10 +17,11 @@ public GraphQL API alone. Built as a possible indicator of software-development 
 4. Ask for each valid account's public contributions in the year (commits, issues, pull requests, reviews,
    new repositories).
 5. **Active developers** = accounts found x share of the sample that is valid and has 10+ public
-   contributions. Margins are binomial sampling error (95%).
+   contributions. The 10+ threshold is our choice; 1+ and 50+ are also reported. Margins are binomial
+   sampling error (95%) and do not cover namesakes, missing locations or private work.
 
 Optional: `--ai` counts active developers who commit to repositories about AI (topic labels from
-Gonzalez et al. 2020, CC BY 4.0, plus our additions, and repository descriptions); `--private` adds the
+Gonzalez et al. 2020, [Zenodo 3722449](https://zenodo.org/records/3722449), CC BY 4.0, plus our additions, and repository descriptions); `--private` adds the
 private contributions people choose to show on their profile as a sensitivity check.
 
 Logins and profile locations are held in memory only. Output files contain totals.
@@ -28,14 +32,18 @@ Logins and profile locations are held in memory only. Output files contain total
 python scripts/github_city_activity.py --queries queries/example_queries.csv --sample 200 --cities Nairobi
 ```
 
-Put a GitHub token (no scopes needed) as `GITHUB_TOKEN=...` in a `.env` file in the project root (see
+Main options: `--queries` (query file), `--year` (default 2025), `--sample` (accounts per city, default
+2000), `--cities` (subset), `--seed`, `--ai` (AI developers), `--private` (sensitivity check). Results are
+written as CSV totals to `data/pilot/` (git-ignored). Put a GitHub token (no scopes needed) as `GITHUB_TOKEN=...` in a `.env` file in the project root (see
 `.env.example`). Query files have the columns `city,order,term,exclude`; `exclude` is a `|`-separated list
 of namesake texts. See `queries/example_queries.csv`. Python 3.9+, standard library only.
 
-## Results so far (pilot, 2025)
+## Results so far (pilot, country level, 2025)
 
-Checked on eight countries of 5-6 million people (Uruguay, Costa Rica, Croatia, New Zealand, Ireland,
-Norway, Denmark, Finland), against GitHub Innovation Graph pushes and OECD.AI:
+Totals for 17 economies, including the eight countries below, the United States and China, are in
+`results/economies_2025.csv` (columns explained in `results/README.md`). Checked on eight countries of 5-6 million people (Uruguay, Costa Rica, Croatia, New Zealand, Ireland,
+Norway, Denmark, Finland), against [GitHub Innovation Graph](https://innovationgraph.github.com/) pushes and
+[OECD.AI](https://oecd.ai/) contributions to public AI projects:
 
 - Ranking agrees with Innovation Graph pushes (Spearman 0.95 for IP-based, 1.00 for profile-based
   pushes); pushes per developer vary 1.3 times across the eight. Margins are about ±12-15%, so close
@@ -50,7 +58,7 @@ Norway, Denmark, Finland), against GitHub Innovation Graph pushes and OECD.AI:
 
 Limits: only users who state a location are found; namesakes can slip through; work in private
 repositories and on other platforms is not seen. Read it as a comparison between places, not a full
-count. City-level validation is still to do. See `docs/methodology_note.md`.
+count. See `docs/methodology_note.md`.
 
 ## Licence
 
