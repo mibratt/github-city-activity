@@ -31,6 +31,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import time
 import unicodedata
@@ -151,6 +152,18 @@ class GitHub:
             return data
         raise RuntimeError("GitHub request failed 8 times")
 
+    def query_retrying(self, query, variables, tries=6):
+        """Like query, for searches: a 502/504 on a search is a timeout, not a size problem,
+        so wait and try again instead of giving up."""
+        for attempt in range(tries):
+            try:
+                return self.query(query, variables)
+            except QueryTooLarge as e:
+                if attempt == tries - 1:
+                    raise
+                print(f"  search timed out ({e}); retrying")
+                time.sleep(30 * (attempt + 1))
+
     def _wait(self, headers, attempt):
         retry = headers.get("retry-after")
         if retry:
@@ -170,17 +183,25 @@ def normalise(text):
     return " ".join(text.lower().split())
 
 
+def contains(text, term):
+    """Is term in text? Whole words only for short plain terms ("us", "tx", "usa"),
+    so that "us" does not match "russia"; longer or non-Latin terms match anywhere."""
+    if len(term) <= 3 and term.isascii() and term.isalnum():
+        return re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text) is not None
+    return term in text
+
+
 def is_valid(location, term, earlier, excludes):
     """Does this account belong to this spelling, counted only once per city?"""
     loc = normalise(location)
-    if normalise(term) not in loc:
+    if not contains(loc, normalise(term)):
         return False
-    if any(normalise(t) in loc for t in excludes):
+    if any(contains(loc, normalise(t)) for t in excludes):
         return False
     # GitHub search is accent-sensitive ("reykjavik" does not find "Reykjavík"),
     # so an earlier spelling only covers this account if it matches with accents.
     exact = unicodedata.normalize("NFC", location or "").lower()
-    return not any(unicodedata.normalize("NFC", t).lower() in exact for t in earlier)
+    return not any(contains(exact, unicodedata.normalize("NFC", t).lower()) for t in earlier)
 
 
 def stamp(t):
@@ -195,7 +216,8 @@ def search_text(term, start, end):
 def windows(gh, term, start, end, count=None):
     """Split [start, end] into windows of at most SEARCH_CAP accounts."""
     if count is None:
-        count = gh.query(COUNT_QUERY, {"q": search_text(term, start, end)})["search"]["userCount"]
+        count = gh.query_retrying(COUNT_QUERY,
+                                  {"q": search_text(term, start, end)})["search"]["userCount"]
     if count == 0:
         return []
     if count <= SEARCH_CAP:
@@ -223,8 +245,8 @@ def sample_accounts(gh, term, wins, n, rng):
             continue
         position, after, last = 0, None, max(wanted)
         while position <= last:
-            page = gh.query(LIST_QUERY, {"q": search_text(term, start, end),
-                                         "after": after})["search"]
+            page = gh.query_retrying(LIST_QUERY, {"q": search_text(term, start, end),
+                                                  "after": after})["search"]
             for node in page["nodes"]:
                 if position in wanted and node and node.get("login"):
                     out.append((node["login"], node.get("location")))
@@ -286,22 +308,92 @@ def contributions(gh, logins, year, repos=None, hidden=None):
     return out
 
 
-def run_city(gh, city, spellings, year, sample, seed, ai=False, private=False, review=None):
+class TimeUp(Exception):
+    """--max-minutes reached: stop between steps; a rerun carries on from the checkpoint."""
+
+
+class Checkpoint:
+    """Saves each finished step (window counts, one spelling's sample) as it completes,
+    so a run that stops can be repeated without redoing finished work. One JSON line
+    per step. Totals only: no logins, locations of single accounts are never written.
+    A saved spelling is reused only if its settings (excludes, sample size, earlier
+    spellings) are unchanged. Rejected locations are saved only when a spelling rejects
+    them at least MIN_REJECTED times, as in the results files (so single profiles
+    never reach the disk)."""
+
+    def __init__(self, path):
+        self.path, self.saved = path, {}
+        if path is not None and path.exists():
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue  # half-written last line from an interrupted run
+                    self.saved[(row["city"], row["stage"], row["term"])] = row
+
+    def get(self, city, stage, term, sig=None):
+        row = self.saved.get((city, stage, term))
+        return row if row and row.get("sig") == sig else None
+
+    def put(self, city, stage, term, sig=None, **data):
+        row = {"city": city, "stage": stage, "term": term, "sig": sig, **data}
+        self.saved[(city, stage, term)] = row
+        if self.path is not None:
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _when(text):
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def run_city(gh, city, spellings, year, sample, seed, ai=False, private=False, review=None,
+             ckpt=None, deadline=None, min_sample=50):
+    ckpt = ckpt or Checkpoint(None)
+
+    def check_time():
+        if deadline and time.time() > deadline:
+            raise TimeUp
     t0, req0, pts0 = time.time(), gh.requests, gh.points
     end = datetime(year, 12, 31, 23, 59, 59, tzinfo=timezone.utc)
     parts = []
     for term, excludes in spellings:
-        wins = windows(gh, term, FIRST_ACCOUNT, end)
+        row = ckpt.get(city, "windows", term)
+        if row:
+            wins = [(_when(a), _when(b), n) for a, b, n in row["windows"]]
+            print(f"  {term}: {sum(w[2] for w in wins):,} accounts in {len(wins)} windows (saved)")
+        else:
+            check_time()
+            wins = windows(gh, term, FIRST_ACCOUNT, end)
+            ckpt.put(city, "windows", term,
+                     windows=[[stamp(a), stamp(b), n] for a, b, n in wins])
+            print(f"  {term}: {sum(w[2] for w in wins):,} accounts in {len(wins)} windows")
         parts.append({"term": term, "excludes": excludes, "windows": wins,
                       "found": sum(w[2] for w in wins)})
-        print(f"  {term}: {parts[-1]['found']:,} accounts in {len(wins)} windows")
     all_found = sum(p["found"] for p in parts)
     rejected = collections.Counter()
     earlier = []
     topics = collections.Counter()  # active developers per AI topic label
     for p in parts:
-        # Sample in proportion to size, but give every spelling at least 50.
-        n = max(round(sample * p["found"] / all_found), 50) if p["found"] else 0
+        # Sample in proportion to size, but give every spelling at least min_sample (default 50).
+        n = max(round(sample * p["found"] / all_found), min_sample) if p["found"] else 0
+        sig = [p["excludes"], n, list(earlier), seed, bool(ai), bool(private)]
+        row = ckpt.get(city, "spelling", p["term"], sig)
+        if row:
+            p.update(sampled=row["sampled"], valid=row["valid"],
+                     active={k: v for k, v in row["active"]})
+            rejected.update(row["rejected"])
+            topics.update(row["topics"])
+            if review is not None:
+                review.extend(row["review"])
+            earlier.append(p["term"])
+            print(f"  {p['term']}: sampled {p['sampled']}, valid {p['valid']}, "
+                  f"active ({MAIN_THRESHOLD}+) {p['active'][MAIN_THRESHOLD]} (saved)")
+            continue
+        check_time()
+        rej0, top0, rev0 = collections.Counter(rejected), collections.Counter(topics), \
+            len(review) if review is not None else 0
         rng = random.Random(f"{seed}-{city}-{p['term']}-{year}")
         accounts = sample_accounts(gh, p["term"], p["windows"], n, rng) if n else []
         valid = []
@@ -336,6 +428,10 @@ def run_city(gh, city, spellings, year, sample, seed, ai=False, private=False, r
             for t in THRESHOLDS:
                 p["active"][f"priv_{t}"] = sum(v + h >= t for v, h in zip(values, hidden))
             p["active"]["shows_private"] = sum(h > 0 for h in hidden)
+        ckpt.put(city, "spelling", p["term"], sig, sampled=p["sampled"], valid=p["valid"],
+                 active=[[k, v] for k, v in p["active"].items()],
+                 rejected={k: v for k, v in (rejected - rej0).items() if v >= MIN_REJECTED},
+                 topics=dict(topics - top0), review=[])
         earlier.append(p["term"])
         print(f"  {p['term']}: sampled {p['sampled']}, valid {p['valid']}, "
               f"active ({MAIN_THRESHOLD}+) {p['active'][MAIN_THRESHOLD]}")
@@ -399,11 +495,17 @@ def main():
     parser.add_argument("--cities", nargs="*", help="default: all in the query file")
     parser.add_argument("--queries", type=Path, default=ROOT / "queries" / "city_queries.csv")
     parser.add_argument("--seed", default="1")
+    parser.add_argument("--min-sample", type=int, default=50,
+                        help="fewest accounts sampled per spelling (default 50; with many spellings "
+                             "this, not --sample, decides the total)")
     parser.add_argument("--private", action="store_true",
                         help="also count the private contributions people show on their profile")
     parser.add_argument("--review", action="store_true",
                         help="with --ai: write matched repository descriptions for a manual check "
                              "(public text only, no names; delete the file afterwards)")
+    parser.add_argument("--max-minutes", type=float,
+                        help="stop cleanly after this many minutes (between steps); rerun the same "
+                             "command to continue from the checkpoint")
     parser.add_argument("--ai", action="store_true",
                         help="also count active developers committing to AI repositories")
     args = parser.parse_args()
@@ -417,22 +519,31 @@ def main():
     # Output is data: it belongs under data/, which git ignores.
     folder = ROOT / "data" / "pilot"
     folder.mkdir(parents=True, exist_ok=True)
-    tag = f"{args.year}_n{args.sample}_seed{args.seed}" + ("_ai" if args.ai else "") + ("_private" if args.private else "")
+    tag = f"{args.year}_n{args.sample}_seed{args.seed}" + ("_ai" if args.ai else "") + ("_private" if args.private else "") \
+        + (f"_min{args.min_sample}" if args.min_sample != 50 else "")
     results = folder / f"city_activity_{tag}.csv"
     done = set()
     if results.exists():
         with open(results, encoding="utf-8-sig", newline="") as f:
             done = {r["city"] for r in csv.DictReader(f)}
 
+    # No checkpoint with --review: it would keep repository descriptions on disk.
+    ckpt = Checkpoint(None if args.review else folder / f"checkpoint_{tag}.jsonl")
+    deadline = time.time() + args.max_minutes * 60 if args.max_minutes else None
     gh = GitHub(read_token())
     for city in wanted:
         if city in done:
             print(f"{city}: already in {results.name}, skipped")
             continue
         print(city)
-        result, variants, rejected, labels, review = run_city(
-            gh, city, queries[city], args.year, args.sample, args.seed, args.ai,
-            args.private, [] if args.review else None)
+        try:
+            result, variants, rejected, labels, review = run_city(
+                gh, city, queries[city], args.year, args.sample, args.seed, args.ai,
+                args.private, [] if args.review else None, ckpt, deadline, args.min_sample)
+        except TimeUp:
+            print(f"Stopped after {args.max_minutes:g} minutes at {city}; progress is saved. "
+                  "Run the same command again to continue.")
+            return
         run = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         append_csv(folder / f"variants_{tag}.csv", [{**v, "run_date": run} for v in variants])
         append_csv(folder / f"rejected_locations_{tag}.csv", rejected)
